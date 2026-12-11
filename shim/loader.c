@@ -12,6 +12,10 @@
 #include "fdt.h"
 #include "loader.h"
 #include "board.h"
+#include "inflate.h"
+#include "mmu.h"
+
+#define BLK_32M		0x2000000UL
 
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
@@ -75,6 +79,30 @@ static int magic_ok(const char *m)
 	return 1;
 }
 
+/*
+ * 2026-12-11 (Relish): a compressed payload is a RELISHZ1 header followed by the SWEETXNU payload as raw DEFLATE
+ * (tools/mkrelishboot.py). The header names the OS (for the menu) and the payload's RAM window, so the loader
+ * can pick where to inflate it before reading the payload itself: the top of that window, far above where the
+ * kernel, ADT and boot_args go. Plain SWEETXNU payloads still boot as before.
+ */
+struct zpayload {
+	char magic[8];			/* "RELISHZ1" */
+	uint32_t version, os;		/* 1; LOADER_OS_IOS / LOADER_OS_MACOS */
+	uint64_t comp_size, raw_size;	/* DEFLATE bytes after this header; the SWEETXNU payload's size */
+	uint64_t phys_base, mem_size;	/* copied from the payload header */
+	uint8_t reserved[16];
+};
+_Static_assert(sizeof(struct zpayload) == 64, "RELISHZ1 header layout");
+
+static int zmagic_ok(const char *m)
+{
+	static const char want[] = "RELISHZ1";
+	for (int i = 0; i < 8; i++)
+		if (m[i] != want[i])
+			return 0;
+	return 1;
+}
+
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 /* Bytes a payload takes in the ramdisk: up to the end of its last segment or its ADT. */
@@ -89,15 +117,29 @@ static uint64_t payload_span(const struct payload *p)
 	return end;
 }
 
-/* The n-th payload in [rd_start, rd_end), or 0. */
+/* Bytes an entry takes in the ramdisk, or 0 if `at` holds neither a payload nor a RELISHZ1 one. */
+static uint64_t entry_span(uint64_t at, uint64_t rd_end)
+{
+	if (at + sizeof(struct payload) <= rd_end) {
+		const struct payload *p = (const struct payload *)at;
+		if (magic_ok(p->magic) && p->version == 1 && p->nsegs <= 64)
+			return payload_span(p);
+	}
+	if (at + sizeof(struct zpayload) <= rd_end) {
+		const struct zpayload *z = (const struct zpayload *)at;
+		if (zmagic_ok(z->magic) && z->version == 1 && at + sizeof(*z) + z->comp_size <= rd_end)
+			return sizeof(*z) + z->comp_size;
+	}
+	return 0;
+}
+
+/* The n-th payload (plain or RELISHZ1) in [rd_start, rd_end), or 0. */
 static uint64_t payload_at(uint64_t rd_start, uint64_t rd_end, int n)
 {
 	uint64_t at = rd_start;
 	for (int k = 0;; k++) {
-		if (at + sizeof(struct payload) > rd_end)
-			return 0;
-		const struct payload *p = (const struct payload *)at;
-		if (!magic_ok(p->magic) || p->version != 1 || p->nsegs > 64)
+		uint64_t span = entry_span(at, rd_end);
+		if (span == 0)
 			return 0;
 		if (k == n)
 			return at;
@@ -105,7 +147,7 @@ static uint64_t payload_at(uint64_t rd_start, uint64_t rd_end, int n)
 		 * ABL's initrd-start is not guaranteed to have the same alignment, so
 		 * align the offset, then add the ramdisk base back. */
 		uint64_t offset = at - rd_start;
-		offset = (offset + payload_span(p) + 0xfff) & ~0xfffUL;
+		offset = (offset + span + 0xfff) & ~0xfffUL;
 		at = rd_start + offset;
 	}
 }
@@ -120,6 +162,18 @@ int loader_count(uintptr_t dtb)
 	while (n < 8 && payload_at(rd_start, rd_end, n))
 		n++;
 	return n;
+}
+
+int loader_os(uintptr_t dtb, int n)
+{
+	uint64_t rd_start, rd_end;
+	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
+	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
+		return LOADER_OS_UNKNOWN;
+	uint64_t at = payload_at(rd_start, rd_end, n);
+	if (at == 0 || !zmagic_ok((const char *)at))
+		return LOADER_OS_UNKNOWN;
+	return (int)((const struct zpayload *)at)->os;
 }
 
 const char *loader_boot(uintptr_t dtb)
@@ -139,6 +193,42 @@ const char *loader_boot_n(uintptr_t dtb, int n)
 	uint64_t pay = payload_at(rd_start, rd_end, n);
 	if (pay == 0)
 		return n == 0 ? "no SWEETXNU payload" : "no such SWEETXNU payload";
+	uint64_t inflated_end = 0;	/* a RELISHZ1 payload: the end of the buffer it was inflated into */
+	if (zmagic_ok((const char *)pay)) {
+		const struct zpayload *z = (const struct zpayload *)pay;
+		/* the top of the payload's own RAM window, 16 KiB aligned */
+		uint64_t buf = (z->phys_base + z->mem_size - z->raw_size) & ~(PAGE_16K - 1);
+		if (z->raw_size == 0 || z->raw_size > z->mem_size / 2 || buf < z->phys_base)
+			return "bad RELISHZ1 header";
+#if BOARD_MENU
+		uint64_t ram_top = 0;
+		if (fdt_memory_covers(dtb, z->phys_base, z->phys_base + z->mem_size + 0x100000, &ram_top) == 0) {
+			con_hex("RAMTOP", ram_top);
+			return "this phone has less RAM than the payload was built for (mkadt.py --ram)";
+		}
+#endif
+		if (buf < rd_end && buf + z->raw_size > rd_start)
+			return "inflate buffer overlaps the ramdisk";
+		con_hex2("INFLATE", "to=", buf, "size=", z->raw_size);
+		/* caches on for the inflate (mmu.c mmu_enable_ranges): the compressed bytes page by page, the buffer as
+		 * whole 32MB blocks of high DRAM; everything is cleaned to memory and the MMU is off again before the
+		 * payload is used. If the tables cannot be built it inflates with the MMU off: slow (~1 min), same result. */
+		struct mmu_range in_r = {pay, pay + sizeof(*z) + z->comp_size};
+		struct mmu_range buf_r = {buf & ~(BLK_32M - 1), (buf + z->raw_size + BLK_32M - 1) & ~(BLK_32M - 1)};
+		struct mmu_range both[2] = {in_r, buf_r};
+		struct mmu_info mi;
+		int cached = mmu_enable_ranges(&mi, &in_r, 1, &buf_r, 1) == 0;
+		int64_t got = inflate_raw((uint8_t *)buf, z->raw_size, (const uint8_t *)(pay + sizeof(*z)), z->comp_size);
+		if (cached)
+			mmu_disable_ranges(both, 2);
+		con_hex2("INFLATED", "bytes=", (uint64_t)got, "cached=", (uint64_t)cached);
+		if (got != (int64_t)z->raw_size)
+			return "compressed payload is damaged (inflate failed)";
+		pay = buf;
+		inflated_end = buf + z->raw_size;
+		if (!magic_ok((const char *)pay))
+			return "compressed payload is not a SWEETXNU payload";
+	}
 	const struct payload *p = (const struct payload *)pay;
 	if (p->version != 1 || (p->adt_off & 7) || (pay & 7))
 		return "bad payload header";
@@ -165,6 +255,9 @@ const char *loader_boot_n(uintptr_t dtb, int n)
 	/* The payload must not overlap where the kernel goes. */
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
 		return "ramdisk overlaps kernel memory";
+	/* An inflated payload sits at the top of the window: it must stay above the kernel, ADT and boot_args. */
+	if (inflated_end && pay < p->kernel_end + (p->phys_base - p->virt_base) + p->adt_size + 2 * PAGE_16K)
+		return "inflated payload overlaps the kernel";
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];

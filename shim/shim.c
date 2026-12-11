@@ -494,13 +494,31 @@ void shim_main(uint64_t dtb)
 	 * relocation, and the shim runs unrelocated. */
 	struct menu_entry entries[5];
 	int npay = loader_count(dtb);
+	/*
+	 * 2026-12-11 (Relish): payloads built by tools/mkrelishboot.py say which OS they are (loader_os), in any
+	 * order and any combination; untagged ones keep the old order, payload 0 = iOS 27, payload 1 = macOS 27.
+	 */
+	int ios_pay = -1, mac_pay = -1, tagged = 0;
+	for (int i = 0; i < npay; i++) {
+		int os = loader_os(dtb, i);
+		if (os != LOADER_OS_UNKNOWN)
+			tagged = 1;
+		if (os == LOADER_OS_IOS && ios_pay < 0)
+			ios_pay = i;
+		else if (os == LOADER_OS_MACOS && mac_pay < 0)
+			mac_pay = i;
+	}
+	if (!tagged) {
+		ios_pay = npay >= 1 ? 0 : -1;
+		mac_pay = npay >= 2 ? 1 : -1;
+	}
 	entries[0].title = "iOS 27";
-	entries[0].detail = npay >= 1 ? "iPhone 14 Pro, partition ios27" : "not in this boot image";
-	entries[0].enabled = npay >= 1;
+	entries[0].detail = ios_pay >= 0 ? "iPhone 14 Pro" : "not in this boot image";
+	entries[0].enabled = ios_pay >= 0;
 	entries[0].icon = menu_icon_ios27;
 	entries[1].title = "macOS 27";
-	entries[1].detail = npay >= 2 ? "partition macos" : "not installed yet";
-	entries[1].enabled = npay >= 2;
+	entries[1].detail = mac_pay >= 0 ? "Mac" : "not in this boot image";
+	entries[1].enabled = mac_pay >= 0;
 	entries[1].icon = menu_icon_macos27;
 	entries[2].title = "Android";
 	entries[2].detail = "One UI, restarts once";
@@ -517,7 +535,7 @@ void shim_main(uint64_t dtb)
 		entries[i].small = 1;
 	}
 	__asm__ volatile("" ::: "memory");
-	int def = (kept >= 0 && entries[kept].enabled) ? kept : entries[0].enabled ? 0 : 2;
+	int def = (kept >= 0 && entries[kept].enabled) ? kept : entries[0].enabled ? 0 : entries[1].enabled ? 1 : 2;
 	/* MMU on for drawing (mmu.c: image Normal WB, framebuffer Normal-NC, everything else Device as
 	 * with the MMU off); off again before the UFS write below. Without it the menu still works, slowly. */
 	stage = "menu mmu";
@@ -614,10 +632,7 @@ void shim_main(uint64_t dtb)
 		con_quiet = 1;
 	}
 	stage = "loader";
-	int pay_index = 0;
-	if (choice == 1 && entries[1].enabled) {
-		pay_index = 1;
-	}
+	int pay_index = (choice == 1 && mac_pay >= 0) ? mac_pay : ios_pay >= 0 ? ios_pay : 0;
 #else
 	int pay_index = 0;
 #endif

@@ -54,8 +54,9 @@
 
 extern char _head[], _end[];
 
-/* 1 L2 + up to 2 L3 tables, plus slack to align to 16K at runtime */
-static uint64_t pt_pool[4 * NENT] __attribute__((aligned(4096)));
+/* 1 L2 + up to 6 L3 tables (image, and mmu_enable_ranges' page ranges), plus slack to align to 16K at runtime */
+#define MAX_L3		6
+static uint64_t pt_pool[(2 + MAX_L3) * NENT] __attribute__((aligned(4096)));
 
 static void dcache_inval_range(uintptr_t start, uintptr_t end)
 {
@@ -72,7 +73,33 @@ static void zero_table(uint64_t *t)
 		t[i] = 0;
 }
 
+/*
+ * 2026-12-11 (Relish, compressed payloads): extra Normal write-back memory for inflating with caches on, ~50x
+ * faster than with the MMU off. `pages` are mapped page by page (16K), the rest of their 32MB block keeping its
+ * usual mapping, so a range near the low carve-outs (the ramdisk) makes no other memory cacheable; `blocks` are
+ * mapped as whole 32MB blocks and must lie in plain high DRAM (the inflate buffer at the top of the payload's RAM
+ * window). Up to 64GB is mapped. mmu_disable_ranges cleans them before the MMU goes off.
+ */
+static uint64_t blk_flags(uint64_t blk, const struct mmu_range *blocks, int nblocks)
+{
+	uint64_t pa = blk << BLK_SHIFT;
+	for (int i = 0; i < nblocks; i++)
+		if (pa + BLK_SIZE > blocks[i].lo && pa < blocks[i].hi)
+			return WB_FLAGS;
+	if (blk == (FB_PHYS >> BLK_SHIFT))
+		return NC_FLAGS;
+	if (pa < (8UL << 30))
+		return DEV_FLAGS;
+	return 0;	/* unmapped */
+}
+
 int mmu_enable(struct mmu_info *info)
+{
+	return mmu_enable_ranges(info, 0, 0, 0, 0);
+}
+
+int mmu_enable_ranges(struct mmu_info *info, const struct mmu_range *pages, int npages,
+		      const struct mmu_range *blocks, int nblocks)
 {
 	uintptr_t img_lo = (uintptr_t)_head & ~(PG_SIZE - 1);
 	uintptr_t img_hi = ((uintptr_t)_end + PG_SIZE - 1) & ~(PG_SIZE - 1);
@@ -83,27 +110,52 @@ int mmu_enable(struct mmu_info *info)
 	info->img_lo = img_lo;
 	info->img_hi = img_hi;
 	info->ttbr = pool;
-	if (((img_hi - 1) >> BLK_SHIFT) - (img_lo >> BLK_SHIFT) > 1)
-		return -1;	/* only room for two L3 tables */
 
-	/* L2: Device everywhere RAM or MMIO can be (first 8GB), rest unmapped */
+	/* L2: Device everywhere RAM or MMIO can be (first 8GB), the framebuffer write-combining, `blocks` write-back,
+	 * the rest unmapped */
 	zero_table(l2);
-	for (uint64_t i = 0; i < (8UL << 30) >> BLK_SHIFT; i++)
-		l2[i] = (i << BLK_SHIFT) | DEV_FLAGS | D_BLOCK;
-	l2[FB_PHYS >> BLK_SHIFT] = (FB_PHYS & ~(BLK_SIZE - 1)) | NC_FLAGS | D_BLOCK;
+	for (uint64_t i = 0; i < NENT; i++) {
+		uint64_t f = blk_flags(i, blocks, nblocks);
+		l2[i] = f ? (i << BLK_SHIFT) | f | D_BLOCK : 0;
+	}
 
-	/* L3 for each block that holds part of the image */
-	for (uint64_t blk = img_lo >> BLK_SHIFT; blk <= (img_hi - 1) >> BLK_SHIFT; blk++) {
-		uint64_t *l3 = (uint64_t *)(pool + (1 + n_l3++) * PG_SIZE);
-		uint64_t base = blk << BLK_SHIFT;
-		for (int i = 0; i < NENT; i++) {
-			uint64_t pa = base + ((uint64_t)i << PG_SHIFT);
-			int ours = pa >= img_lo && pa < img_hi;
-			l3[i] = pa | (ours ? WB_FLAGS : DEV_FLAGS) | D_PAGE;
+	/* L3 for each block that holds part of the image or of a page range: those pages write-back, the rest of
+	 * the block as its L2 entry had it */
+	for (int r = -1; r < npages; r++) {
+		uint64_t lo = r < 0 ? img_lo : pages[r].lo & ~(PG_SIZE - 1);
+		uint64_t hi = r < 0 ? img_hi : (pages[r].hi + PG_SIZE - 1) & ~(PG_SIZE - 1);
+		if (hi <= lo)
+			continue;
+		for (uint64_t blk = lo >> BLK_SHIFT; blk <= (hi - 1) >> BLK_SHIFT; blk++) {
+			if (blk >= NENT)
+				return -1;
+			uint64_t *l3;
+			if ((l2[blk] & 3) == D_TABLE) {
+				l3 = (uint64_t *)(l2[blk] & ~(PG_SIZE - 1));
+			} else {
+				if (n_l3 >= MAX_L3)
+					return -1;
+				l3 = (uint64_t *)(pool + (1 + n_l3++) * PG_SIZE);
+				uint64_t f = blk_flags(blk, blocks, nblocks);
+				for (int i = 0; i < NENT; i++) {
+					uint64_t pa = (blk << BLK_SHIFT) + ((uint64_t)i << PG_SHIFT);
+					l3[i] = f ? pa | f | D_PAGE : 0;
+				}
+				l2[blk] = (uintptr_t)l3 | D_TABLE;
+			}
+			for (int i = 0; i < NENT; i++) {
+				uint64_t pa = (blk << BLK_SHIFT) + ((uint64_t)i << PG_SHIFT);
+				if (pa >= lo && pa < hi)
+					l3[i] = pa | WB_FLAGS | D_PAGE;
+			}
 		}
-		l2[blk] = (uintptr_t)l3 | D_TABLE;
 	}
 	info->n_l3 = n_l3;
+	/* lines left in the cache for the extra ranges would hide what was written with the MMU off */
+	for (int r = 0; r < npages; r++)
+		dcache_inval_range(pages[r].lo & ~(PG_SIZE - 1), (pages[r].hi + PG_SIZE - 1) & ~(PG_SIZE - 1));
+	for (int r = 0; r < nblocks; r++)
+		dcache_inval_range(blocks[r].lo, blocks[r].hi);
 
 	/* Image lines may be stale in the cache from ABL; we wrote memory directly. */
 	dcache_inval_range(img_lo, img_hi);
@@ -167,4 +219,16 @@ void mmu_disable(void)
 		"dsb sy\n"
 		"isb\n"
 		: : "r"(lo), "r"(hi), "r"(line), "r"(mask) : "x9", "x10", "memory", "cc");
+}
+
+/* 2026-12-11: clean+invalidate the ranges mapped by mmu_enable_ranges to memory, then mmu_disable(). */
+void mmu_disable_ranges(const struct mmu_range *r, int n)
+{
+	uint64_t line = 4UL << ((rsr("ctr_el0") >> 16) & 0xf);
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (int i = 0; i < n; i++)
+		for (uintptr_t a = r[i].lo & ~(line - 1); a < r[i].hi; a += line)
+			__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+	mmu_disable();
 }

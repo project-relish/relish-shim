@@ -10,4 +10,13 @@ const char *loader_boot(uintptr_t dtb);
  * n-th (0 = the first, the one loader_boot boots).
  */
 int loader_count(uintptr_t dtb);
+
+/*
+ * 2026-12-11: the OS a payload is for, from its RELISHZ1 header (tools/mkrelishboot.py); plain SWEETXNU payloads
+ * carry none (LOADER_OS_UNKNOWN), and the menu then uses the old order: payload 0 = iOS, payload 1 = macOS.
+ */
+#define LOADER_OS_UNKNOWN	0
+#define LOADER_OS_IOS		1
+#define LOADER_OS_MACOS		2
+int loader_os(uintptr_t dtb, int n);
 const char *loader_boot_n(uintptr_t dtb, int n);
