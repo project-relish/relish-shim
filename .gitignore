@@ -1,0 +1,5 @@
+
+# mkmenuart.py previews
+shim/art/*-preview.png
+shim/out/
+__pycache__/
