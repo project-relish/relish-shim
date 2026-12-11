@@ -17,7 +17,9 @@
 #include "android.h"
 #include "gpt.h"
 #include "menu.h"
+#include "touch.h"
 #include "fdt.h"
+#include "bootopts.h"
 
 #define RESTART_BOOTLOADER	0x77665500U
 #define PSHOLD			0x0c264000UL
@@ -492,8 +494,13 @@ void shim_main(uint64_t dtb)
 		kept = mem[5];
 	/* Filled in code, not with an initializer: a table of string pointers in data would need
 	 * relocation, and the shim runs unrelocated. */
-	struct menu_entry entries[5];
+	struct menu_entry entries[6];
 	int npay = loader_count(dtb);
+	/* 2026-12-11 (Relish): the image's settings (bootopts.c): menu titles, Android on/off, boot options */
+	static struct bootopts bo;
+	uint64_t cfg_n = 0;
+	const char *cfg = loader_config(dtb, &cfg_n);
+	bootopts_parse(&bo, cfg, cfg_n);
 	/*
 	 * 2026-12-11 (Relish): payloads built by tools/mkrelishboot.py say which OS they are (loader_os), in any
 	 * order and any combination; untagged ones keep the old order, payload 0 = iOS 27, payload 1 = macOS 27.
@@ -512,23 +519,28 @@ void shim_main(uint64_t dtb)
 		ios_pay = npay >= 1 ? 0 : -1;
 		mac_pay = npay >= 2 ? 1 : -1;
 	}
-	entries[0].title = "iOS 27";
-	entries[0].detail = ios_pay >= 0 ? "iPhone 14 Pro" : "not in this boot image";
+	entries[0].title = bo.title_ios ? bo.title_ios : "iOS 27";
+	entries[0].detail = ios_pay < 0 ? "not in this boot image" : bo.detail_ios ? bo.detail_ios : "iPhone 14 Pro";
 	entries[0].enabled = ios_pay >= 0;
 	entries[0].icon = menu_icon_ios27;
-	entries[1].title = "macOS 27";
-	entries[1].detail = mac_pay >= 0 ? "Mac" : "not in this boot image";
+	entries[1].title = bo.title_macos ? bo.title_macos : "macOS 27";
+	entries[1].detail = mac_pay < 0 ? "not in this boot image" : bo.detail_macos ? bo.detail_macos : "Mac";
 	entries[1].enabled = mac_pay >= 0;
 	entries[1].icon = menu_icon_macos27;
 	entries[2].title = "Android";
-	entries[2].detail = "One UI, restarts once";
-	entries[2].enabled = 1;
+	entries[2].detail = bo.android ? "One UI, restarts once" : "not in this boot image";
+	entries[2].enabled = bo.android;
 	entries[2].icon = menu_icon_android;
 	for (int i = 0; i < 3; i++)
 		entries[i].small = 0;
-	entries[3].title = "Restart";
-	entries[4].title = "Power off";
-	for (int i = 3; i < 5; i++) {
+	/* small buttons: Options (when the image has boot options), Restart, Power off */
+	int i_opts = bo.nopt > 0 ? 3 : -1;
+	int i_restart = bo.nopt > 0 ? 4 : 3, nent = i_restart + 2;
+	if (i_opts >= 0)
+		entries[i_opts].title = "Options";
+	entries[i_restart].title = "Restart";
+	entries[i_restart + 1].title = "Power off";
+	for (int i = 3; i < nent; i++) {
 		entries[i].detail = "";
 		entries[i].enabled = 1;
 		entries[i].icon = 0;
@@ -536,6 +548,13 @@ void shim_main(uint64_t dtb)
 	}
 	__asm__ volatile("" ::: "memory");
 	int def = (kept >= 0 && entries[kept].enabled) ? kept : entries[0].enabled ? 0 : entries[1].enabled ? 1 : 2;
+	/* the boot options last chosen (menu memory block bytes 8..18), if saved for this same list; else the defaults */
+	uint32_t optmask = bootopts_defaults(&bo);
+	if (memok && bo.nopt > 0 && mem[8] == 'O' && mem[9] == 'P' && mem[10] == 'T' && mem[11] == 1 &&
+	    (uint16_t)(mem[16] | mem[17] << 8) == bo.hash &&
+	    mem[18] == (uint8_t)((mem[12] + mem[13] + mem[14] + mem[15] + mem[16] + mem[17]) ^ 0x5a))
+		optmask = (uint32_t)mem[12] | (uint32_t)mem[13] << 8 | (uint32_t)mem[14] << 16 | (uint32_t)mem[15] << 24;
+	int opts_changed = 0;
 	/* MMU on for drawing (mmu.c: image Normal WB, framebuffer Normal-NC, everything else Device as
 	 * with the MMU off); off again before the UFS write below. Without it the menu still works, slowly. */
 	stage = "menu mmu";
@@ -545,12 +564,33 @@ void shim_main(uint64_t dtb)
 	stage = "menu";
 	/* Restart / Power off (PSCI) never return when they work; if one does, the menu comes back
 	 * with no countdown. Neither is remembered as the default. */
-	int choice = menu_choose(entries, 5, def, 5000);
+	int choice = menu_choose(entries, nent, def, 5000);
 	while (choice >= 3) {
-		smc(choice == 3 ? PSCI_SYSTEM_RESET : PSCI_SYSTEM_OFF, 0, 0, 0);
+		if (choice == i_opts) {
+			struct menu_opt mo[BOOTOPT_MAX];
+			for (int i = 0; i < bo.nopt; i++) {
+				mo[i].label = bo.opt[i].label;
+				mo[i].note = bo.opt[i].osmask == BOOTOPT_IOS ? "iOS only" :
+					     bo.opt[i].osmask == BOOTOPT_MACOS ? "macOS only" : "";
+				mo[i].on = (optmask >> i) & 1;
+			}
+			menu_options(mo, bo.nopt);
+			uint32_t m = 0;
+			for (int i = 0; i < bo.nopt; i++)
+				if (mo[i].on)
+					m |= 1u << i;
+			if (m != optmask) {
+				optmask = m;
+				opts_changed = 1;
+			}
+			choice = menu_choose(entries, nent, def, 0);
+			continue;
+		}
+		smc(choice == i_restart ? PSCI_SYSTEM_RESET : PSCI_SYSTEM_OFF, 0, 0, 0);
 		entries[choice].title = "Failed";
-		choice = menu_choose(entries, 5, choice, 0);
+		choice = menu_choose(entries, nent, choice, 0);
 	}
+	touch_end();	/* 2026-12-11: once, after the last menu screen (touch.c: it cannot be started again) */
 	/* The chosen OS's picture while the MMU is still on, then MMU off for everything that follows. */
 	/* iOS / macOS: the boot picture when the build has one (tools/mkbootpic.py), else the OS's own picture */
 	if (choice == 2 || !menu_bootpic())
@@ -559,11 +599,18 @@ void shim_main(uint64_t dtb)
 	if (menu_mmu)
 		mmu_disable();
 	stage = "bootsel";
-	if (memok && choice != kept) {	/* written only when the choice changed */
+	if (memok && (choice != kept || opts_changed)) {	/* written only when the choice or the options changed */
 		for (unsigned i = 0; i < sizeof(mem); i++)
 			mem[i] = 0;
 		mem[0] = 'S'; mem[1] = 'W'; mem[2] = 'B'; mem[3] = 'M'; mem[4] = 1;
 		mem[5] = (uint8_t)choice; mem[6] = (uint8_t)~choice;
+		if (bo.nopt > 0) {
+			mem[8] = 'O'; mem[9] = 'P'; mem[10] = 'T'; mem[11] = 1;
+			mem[12] = (uint8_t)optmask; mem[13] = (uint8_t)(optmask >> 8);
+			mem[14] = (uint8_t)(optmask >> 16); mem[15] = (uint8_t)(optmask >> 24);
+			mem[16] = (uint8_t)bo.hash; mem[17] = (uint8_t)(bo.hash >> 8);
+			mem[18] = (uint8_t)((mem[12] + mem[13] + mem[14] + mem[15] + mem[16] + mem[17]) ^ 0x5a);
+		}
 		(void)ufs_bootmem_write(mem);
 	}
 	con_quiet = 1;	/* only the chosen picture until the kernel takes the screen; errors turn text back on */
@@ -633,6 +680,10 @@ void shim_main(uint64_t dtb)
 	}
 	stage = "loader";
 	int pay_index = (choice == 1 && mac_pay >= 0) ? mac_pay : ios_pay >= 0 ? ios_pay : 0;
+	/* the boot options that apply to this OS, merged into its boot-args by the loader (loader.c args_merge) */
+	static char optwords[1024];
+	bootopts_words(&bo, optmask, choice == 1 ? BOOTOPT_MACOS : BOOTOPT_IOS, optwords, sizeof(optwords));
+	loader_args_extra = optwords;
 #else
 	int pay_index = 0;
 #endif

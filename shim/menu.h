@@ -22,3 +22,14 @@ int menu_choose(const struct menu_entry *e, int n, int sel, unsigned timeout_ms)
 void menu_booting(const uint8_t *icon);
 /* The boot picture (tools/mkbootpic.py) centred on black; 0 if the build has none (then use menu_booting). */
 int menu_bootpic(void);
+
+/*
+ * 2026-12-11 (Relish): the boot Options screen: one row per option with a switch, then Done. Volume up / down to move,
+ * power to switch (or Done), or tap. Changes `on` in place; returns when Done is chosen.
+ */
+struct menu_opt {
+	const char *label;	/* e.g. "Verbose boot" */
+	const char *note;	/* small line under it ("iOS only"), or "" */
+	int on;
+};
+void menu_options(struct menu_opt *o, int n);

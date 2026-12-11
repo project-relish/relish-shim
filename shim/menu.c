@@ -404,7 +404,7 @@ int menu_choose(const struct menu_entry *e, int n, int sel, unsigned timeout_ms)
 		while (now() < w)
 			;
 	}
-	touch_end();
+	/* 2026-12-11: touch stays on between screens (Options, Failed); shim.c calls touch_end once, before booting */
 	return sel;
 }
 
@@ -434,4 +434,102 @@ void menu_booting(const uint8_t *icon)
 	fill(0, 0, FB_W, FB_H, BG);
 	if (icon)
 		blit_icon(icon, (FB_H - MENU_ICON) / 2, 1);
+}
+
+/* ---- boot options (2026-12-11) ---- */
+#define OPT_Y0		560
+#define OPT_H		150
+#define OPT_GAP		24
+#define OPT_SCALE	4
+#define SW_W		150
+#define SW_H		80
+#define SW_ON		0xff30d158u
+#define SW_OFF		0xff3a3a3cu
+
+static int opt_y(int i) { return OPT_Y0 + i * (OPT_H + OPT_GAP); }
+
+static void draw_opt(const struct menu_opt *o, int n, int i, int sel)
+{
+	int y = opt_y(i);
+	fill(CARD_X - 14, y - 14, CARD_W + 28, OPT_H + 28, BG);
+	if (sel)
+		round_rect(CARD_X - 12, y - 12, CARD_W + 24, OPT_H + 24, 52, CARD_SEL);
+	round_rect(CARD_X, y, CARD_W, OPT_H, 40, CARD);
+	if (i == n) {
+		text(CARD_X + (CARD_W - text_w("Done", OPT_SCALE)) / 2, y + (OPT_H - 16 * OPT_SCALE) / 2, OPT_SCALE, "Done",
+		     TEXT);
+		return;
+	}
+	int has_note = o[i].note && o[i].note[0];
+	text(CARD_X + 50, y + (OPT_H - 16 * OPT_SCALE) / 2 - (has_note ? 20 : 0), OPT_SCALE, o[i].label, TEXT);
+	if (has_note)
+		text(CARD_X + 54, y + OPT_H - 52, 2, o[i].note, TEXT_DIM);
+	int sx = CARD_X + CARD_W - 50 - SW_W, sy = y + (OPT_H - SW_H) / 2;
+	round_rect(sx, sy, SW_W, SW_H, SW_H / 2, o[i].on ? SW_ON : SW_OFF);
+	round_rect(o[i].on ? sx + SW_W - SW_H + 7 : sx + 7, sy + 7, SW_H - 14, SW_H - 14, (SW_H - 14) / 2, TEXT);
+}
+
+static int opt_hit(int n, int x, int y)
+{
+	if (x < CARD_X - 20 || x >= CARD_X + CARD_W + 20)
+		return -1;
+	for (int i = 0; i <= n; i++)
+		if (y >= opt_y(i) - 12 && y < opt_y(i) + OPT_H + 12)
+			return i;
+	return -1;
+}
+
+void menu_options(struct menu_opt *o, int n)
+{
+	keys_init();
+	fill(0, 0, FB_W, FB_H, BG);
+	text_c(300, 7, "Boot options", TEXT);
+	text_c(300 + 16 * 7 + 40, 3, "Volume to move, power to switch", TEXT_DIM);
+	int sel = 0;
+	for (int i = 0; i <= n; i++)
+		draw_opt(o, n, i, i == sel);
+	(void)touch_begin();
+	int tdown = 0, tstart = -1, tx = 0, ty = 0;
+	uint64_t end = now() + ms_ticks(3000);
+	while (keys_now() && now() < end)
+		;
+	unsigned prev = 0;
+	for (;;) {
+		unsigned k = keys_now(), pressed = k & ~prev;
+		prev = k;
+		int act = -1, fx, fy, f = touch_poll(&fx, &fy);
+		if (f == 1) {
+			if (!tdown)
+				tstart = opt_hit(n, fx, fy);
+			tdown = 1;
+			tx = fx;
+			ty = fy;
+		} else if (f == 0 && tdown) {
+			tdown = 0;
+			if (tstart >= 0 && opt_hit(n, tx, ty) == tstart)
+				act = tstart;
+		}
+		int move = (pressed & KEY_DOWN) ? 1 : (pressed & KEY_UP) ? -1 : 0;
+		if (move) {
+			int s = (sel + move + n + 1) % (n + 1);
+			draw_opt(o, n, sel, 0);
+			draw_opt(o, n, s, 1);
+			sel = s;
+		}
+		if (pressed & KEY_POWER)
+			act = sel;
+		if (act >= 0) {
+			if (act != sel) {
+				draw_opt(o, n, sel, 0);
+				sel = act;
+			}
+			if (act == n)
+				break;
+			o[act].on = !o[act].on;
+			draw_opt(o, n, act, 1);
+		}
+		uint64_t w = now() + ms_ticks(20);
+		while (now() < w)
+			;
+	}
 }

@@ -6,11 +6,11 @@
 	.balign 16
 	.global menu_icon_ios27
 menu_icon_ios27:
-	.incbin "art/ios27.bin"
+	.incbin "out/ios-icon.bin"	/* 2026-12-11: as android-icon.bin; default art/ios27.bin */
 	.balign 16
 	.global menu_icon_macos27
 menu_icon_macos27:
-	.incbin "art/macos27.bin"
+	.incbin "out/macos-icon.bin"	/* default art/macos27.bin */
 	.balign 16
 	.global menu_icon_android
 menu_icon_android:

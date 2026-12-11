@@ -8,6 +8,9 @@ naming the OS and the payload's RAM window, then the payload as raw DEFLATE; the
 inflates it at the top of that window and boots it, and the menu shows the OSes the image holds (shim.c). The shim
 must be new enough to know RELISHZ1 (2026-12-11); --no-compress stores plain payloads for older shims (then the
 order is the menu's: iOS first, macOS second). ABL leaves ~46 MiB for the ramdisk: a bigger one is refused.
+
+--config FILE adds the image's settings (shim/bootopts.h: android=0|1, menu titles, opt=ID|Label|ios,macos|0|words
+boot options for the menu's Options screen) as a RELISHC1 entry after the payloads; --set KEY=VALUE adds a line.
 Writes nothing to the phone. 2026-12-11 (Relish).
 """
 import argparse, os, struct, subprocess, sys, tempfile, zlib
@@ -33,6 +36,8 @@ def main():
     ap.add_argument('stock'); ap.add_argument('shim'); ap.add_argument('out')
     ap.add_argument('--payload', action='append', required=True, metavar='OS=FILE', help='ios=FILE or macos=FILE')
     ap.add_argument('--no-compress', action='store_true')
+    ap.add_argument('--config', help='settings text: android=, title.*=, detail.*=, opt= lines')
+    ap.add_argument('--set', action='append', default=[], metavar='KEY=VALUE', help='one more settings line')
     a = ap.parse_args()
     shim = open(a.shim, 'rb').read()
     if not a.no_compress and b'RELISHZ1' not in shim:
@@ -63,6 +68,28 @@ def main():
         rd += z
         print(f'{osname}: {len(blob)} -> {len(z)} bytes ({100 * len(z) // len(blob)}%), RAM window '
               f'{phys_base:#x}+{mem_size:#x}')
+    cfg = ''
+    if a.config:
+        cfg += ''.join(l for l in open(a.config).read().splitlines(True) if l.strip() and not l.lstrip().startswith('#'))
+    for kv in a.set:
+        cfg += kv + '\n'
+    if cfg:
+        if b'RELISHC1' not in shim:
+            sys.exit(f'{a.shim}: this shim does not read image settings (RELISHC1); rebuild it or drop --config/--set')
+        if not cfg.endswith('\n'):
+            cfg += '\n'
+        for l in cfg.splitlines():
+            if l.startswith('opt=') and len(l.split('|', 4)) != 5:
+                sys.exit(f'bad option line (want opt=ID|Label|ios,macos|0|words): {l}')
+        nopt = sum(1 for l in cfg.splitlines() if l.startswith('opt='))
+        if nopt > 16:
+            sys.exit(f'{nopt} boot options; the shim takes 16')
+        body = cfg.encode()
+        if len(body) > 8000:
+            sys.exit('settings text over 8000 bytes')
+        rd += b'\0' * ((-len(rd)) % 4096)
+        rd += struct.pack('<8sIIQ40s', b'RELISHC1', 1, 0, len(body), b'\0' * 40) + body
+        print(f'settings: {len(body)} bytes, {nopt} boot options')
     room = RAMDISK_ROOM - max(0, len(shim) - 3_500_000)
     print(f'ramdisk {len(rd)} bytes ({len(rd) / 1048576:.1f} MiB) of {room / 1048576:.1f} MiB')
     if len(rd) > room:

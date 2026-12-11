@@ -19,4 +19,9 @@ int loader_count(uintptr_t dtb);
 #define LOADER_OS_IOS		1
 #define LOADER_OS_MACOS		2
 int loader_os(uintptr_t dtb, int n);
+
+/* 2026-12-11: the image's RELISHC1 settings text (bootopts.c), or 0; and the boot options' words for the next boot
+ * (loader.c args_merge): same-key words replace the payload's, "!key" removes one. */
+const char *loader_config(uintptr_t dtb, uint64_t *size);
+extern const char *loader_args_extra;
 const char *loader_boot_n(uintptr_t dtb, int n);

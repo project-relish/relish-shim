@@ -22,15 +22,19 @@ mkdir -p out
 [ -f out/bootpic.bin ] || python3 ../tools/mkbootpic.py --none
 # The Android entry's picture: out/android-icon.bin when the user made one (git-ignored), else the committed one.
 [ -f out/android-icon.bin ] || cp art/android.bin out/android-icon.bin
-for f in start.S art.S shim.c console.c mmu.c fdt.c loader.c inflate.c ufs.c gpt.c spmi.c bootsel.c android.c menu.c touch.c; do
+# 2026-12-11 (Relish): the iOS and macOS pictures the same way: out/ios-icon.bin / out/macos-icon.bin when the user
+# made them (tools/mkmenuart.py convert; Relish build.sh puts them there from local.conf), else the committed ones.
+[ -f out/ios-icon.bin ] || cp art/ios27.bin out/ios-icon.bin
+[ -f out/macos-icon.bin ] || cp art/macos27.bin out/macos-icon.bin
+for f in start.S art.S shim.c console.c mmu.c fdt.c loader.c inflate.c bootopts.c ufs.c gpt.c spmi.c bootsel.c android.c menu.c touch.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o
 done
 # The image runs wherever ABL puts it with no relocation pass: only the
 # header's image_size (start.o, linked at 0) may be an absolute address.
-abs=$(aarch64-linux-gnu-readelf -r out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/inflate.o out/ufs.o out/gpt.o out/spmi.o out/bootsel.o out/android.o out/menu.o out/touch.o | grep -c ABS64 || true)
+abs=$(aarch64-linux-gnu-readelf -r out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/inflate.o out/bootopts.o out/ufs.o out/gpt.o out/spmi.o out/bootsel.o out/android.o out/menu.o out/touch.o | grep -c ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations in C objects" >&2; exit 1; }
 $CC $CFLAGS -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N \
-	out/start.o out/art.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/inflate.o out/ufs.o out/gpt.o out/spmi.o out/bootsel.o out/android.o out/menu.o out/touch.o -o out/shim.elf
+	out/start.o out/art.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/inflate.o out/bootopts.o out/ufs.o out/gpt.o out/spmi.o out/bootsel.o out/android.o out/menu.o out/touch.o -o out/shim.elf
 $OBJCOPY -O binary out/shim.elf out/Image
 # ABL copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size=$((0x$(aarch64-linux-gnu-nm out/shim.elf | awk '$3=="_end"{print $1}')))

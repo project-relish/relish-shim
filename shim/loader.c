@@ -103,6 +103,25 @@ static int zmagic_ok(const char *m)
 	return 1;
 }
 
+/* 2026-12-11: the image's settings (menu titles, Android on/off, boot options): RELISHC1, then text (bootopts.c). It
+ * goes after the payloads, so older shims, which stop at the first entry they do not know, still find them. */
+struct zconfig {
+	char magic[8];			/* "RELISHC1" */
+	uint32_t version, reserved;	/* 1 */
+	uint64_t size;			/* text bytes after this header */
+	uint8_t pad[40];
+};
+_Static_assert(sizeof(struct zconfig) == 64, "RELISHC1 header layout");
+
+static int cmagic_ok(const char *m)
+{
+	static const char want[] = "RELISHC1";
+	for (int i = 0; i < 8; i++)
+		if (m[i] != want[i])
+			return 0;
+	return 1;
+}
+
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 /* Bytes a payload takes in the ramdisk: up to the end of its last segment or its ADT. */
@@ -129,20 +148,26 @@ static uint64_t entry_span(uint64_t at, uint64_t rd_end)
 		const struct zpayload *z = (const struct zpayload *)at;
 		if (zmagic_ok(z->magic) && z->version == 1 && at + sizeof(*z) + z->comp_size <= rd_end)
 			return sizeof(*z) + z->comp_size;
+		const struct zconfig *c = (const struct zconfig *)at;
+		if (cmagic_ok(c->magic) && c->version == 1 && c->size <= 65536 && at + sizeof(*c) + c->size <= rd_end)
+			return sizeof(*c) + c->size;
 	}
 	return 0;
 }
 
-/* The n-th payload (plain or RELISHZ1) in [rd_start, rd_end), or 0. */
+/* The n-th payload (plain or RELISHZ1) in [rd_start, rd_end), or 0; n = -1: the RELISHC1 settings entry. */
 static uint64_t payload_at(uint64_t rd_start, uint64_t rd_end, int n)
 {
 	uint64_t at = rd_start;
-	for (int k = 0;; k++) {
+	for (int k = 0;;) {
 		uint64_t span = entry_span(at, rd_end);
 		if (span == 0)
 			return 0;
-		if (k == n)
+		int config = cmagic_ok((const char *)at);
+		if (n < 0 ? config : !config && k == n)
 			return at;
+		if (!config)
+			k++;
 		/* mktripleboot.py aligns each payload offset relative to the ramdisk.
 		 * ABL's initrd-start is not guaranteed to have the same alignment, so
 		 * align the offset, then add the ramdisk base back. */
@@ -162,6 +187,104 @@ int loader_count(uintptr_t dtb)
 	while (n < 8 && payload_at(rd_start, rd_end, n))
 		n++;
 	return n;
+}
+
+const char *loader_config(uintptr_t dtb, uint64_t *size)
+{
+	uint64_t rd_start, rd_end;
+	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
+	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
+		return 0;
+	uint64_t at = payload_at(rd_start, rd_end, -1);
+	if (at == 0)
+		return 0;
+	*size = ((const struct zconfig *)at)->size;
+	return (const char *)(at + sizeof(struct zconfig));
+}
+
+/*
+ * 2026-12-11: boot options (bootopts.c). Words in loader_args_extra replace the payload's own words with the same key
+ * (the part before '=', or the whole word: "-v"); "!key" only removes. The result is checked against the
+ * 607-byte limit.
+ */
+const char *loader_args_extra;
+
+static int key_len(const char *w, int n)
+{
+	int k = 0;
+	while (k < n && w[k] != '=')
+		k++;
+	return k;
+}
+
+static int same_key(const char *a, int an, const char *b, int bn)
+{
+	int ka = key_len(a, an), kb = key_len(b, bn);
+	if (ka != kb)
+		return 0;
+	for (int i = 0; i < ka; i++)
+		if (a[i] != b[i])
+			return 0;
+	return 1;
+}
+
+/* Does extra hold a word (or !word) with w's key? */
+static int extra_has(const char *extra, const char *w, int wn)
+{
+	const char *e = extra;
+	while (*e) {
+		while (*e == ' ')
+			e++;
+		const char *s = e;
+		while (*e && *e != ' ')
+			e++;
+		if (e > s) {
+			const char *k = s[0] == '!' ? s + 1 : s;
+			if (same_key(k, (int)(e - k), w, wn))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static int put_word(char *out, int o, const char *w, int n)
+{
+	if (o && o < BOOT_LINE_LENGTH)
+		out[o++] = ' ';
+	for (int i = 0; i < n && o < BOOT_LINE_LENGTH; i++)
+		out[o++] = w[i];
+	return o;
+}
+
+/* out (BOOT_LINE_LENGTH) = base with extra applied; -1 if it does not fit in 607 bytes. */
+static int args_merge(char *out, const char *base, const char *extra)
+{
+	int o = 0;
+	const char *b = base;
+	for (int i = 0; i < BOOT_LINE_LENGTH && b[i]; ) {
+		while (i < BOOT_LINE_LENGTH && b[i] == ' ')
+			i++;
+		int s = i;
+		while (i < BOOT_LINE_LENGTH && b[i] && b[i] != ' ')
+			i++;
+		if (i > s && !extra_has(extra, b + s, i - s))
+			o = put_word(out, o, b + s, i - s);
+	}
+	const char *e = extra;
+	while (*e) {
+		while (*e == ' ')
+			e++;
+		const char *s = e;
+		while (*e && *e != ' ')
+			e++;
+		if (e > s && s[0] != '!')
+			o = put_word(out, o, s, (int)(e - s));
+	}
+	if (o > BOOT_LINE_LENGTH - 1)
+		return -1;
+	for (int i = o; i < BOOT_LINE_LENGTH; i++)
+		out[i] = 0;
+	return o;
 }
 
 int loader_os(uintptr_t dtb, int n)
@@ -290,8 +413,17 @@ const char *loader_boot_n(uintptr_t dtb, int n)
 	ba->Video.v_depth = 32;
 	ba->deviceTreeP = adt_pa - pa_of_va_base;	/* xnu reads it with the MMU on: a VA */
 	ba->deviceTreeLength = (uint32_t)p->adt_size;
+	static char args[BOOT_LINE_LENGTH];
+	if (loader_args_extra && loader_args_extra[0]) {
+		if (args_merge(args, p->cmdline, loader_args_extra) < 0)
+			return "boot options make the boot-args longer than 607 bytes";
+	} else {
+		for (int i = 0; i < BOOT_LINE_LENGTH; i++)
+			args[i] = p->cmdline[i];
+		args[BOOT_LINE_LENGTH - 1] = 0;
+	}
 	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
-		ba->CommandLine[i] = p->cmdline[i];
+		ba->CommandLine[i] = args[i];
 	ba->memSizeActual = p->mem_size;
 	con_hex2("BOOTARG", "pa=", ba_pa, "top=", top);
 
