@@ -7,6 +7,11 @@ address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu
 import hashlib, os, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Relish (2026-12-11): the device's own inputs (Apple device trees, phone firmware) are never in git; build.sh points
+# at them with RELISH_RESEARCH / RELISH_DTB. Default: the old layout, research/ and dtb/ next to tools/.
+_TOOLS = os.path.dirname(os.path.abspath(__file__))
+_RESEARCH = os.environ.get('RELISH_RESEARCH', os.path.join(_TOOLS, '../research'))
+_DTB = os.environ.get('RELISH_DTB', os.path.join(_TOOLS, '../dtb'))
 import adt  # noqa: E402
 
 # Kernel-managed RAM: above every Qualcomm XPU carve-out (see NOTES.md)
@@ -128,14 +133,14 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 # an Apple artifact (kept out of git): extract it from the IPSW with
 #   tools/remotezip.py URL DeviceTree.d22ap.im4p DIR
 #   ipsw img4 im4p extract DIR/Firmware/all_flash/DeviceTree.d22ap.im4p -o d22ap.adt
-D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
+D22AP_ADT = os.path.join(_RESEARCH, 'ipsw-x/d22ap.adt')
 # --identity d73: present the iPhone 14 Pro the iOS 26 IPSW is for (iPhone15,2 / D73AP), so MobileGestalt's
 # ProductType / marketing name ("iPhone 14 Pro" in Settings > About) and /product match the userland. Needs the
 # decoded D73AP device tree (LZFSE inside the IM4P; decode on the Mac):
 #   ipsw img4 im4p extract research/ios26/DeviceTree.d73ap.im4p -o research/ios26/d73ap.adt
 # chip-id, ECID and /chosen/manifest-properties stay as before on purpose: IOPlatformUUID (ByHost prefs, the
 # kernel's migration-skip plist A9683613-...) is derived from chip-id + ECID, and cryptexd already accepts them.
-D73AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ios26/d73ap.adt')
+D73AP_ADT = os.path.join(_RESEARCH, 'ios26/d73ap.adt')
 IDENTITY = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else 'd22'
 if IDENTITY not in ('d22', 'd73'):
     sys.exit('--identity: d22 (iPhone X, default) or d73 (iPhone 14 Pro)')
@@ -185,11 +190,11 @@ def node(name, props=(), children=()):
 
 # --guacamole: Adreno 640 firmware for the kernel's GPU bring-up (sweet_gpu.c,
 # ADT /sweet-gpu), pulled from the phone's /vendor/firmware (not in git).
-GPU_FW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/gpu/fw')
+GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw')
 # --hotdogg: its own copy from its /vendor/firmware (the zap shader is signed per OEM build: never assume
 # guacamole's), research/gpu/fw-hotdogg, not in git.
 if HOTDOGG:
-    GPU_FW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/gpu/fw-hotdogg')
+    GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw-hotdogg')
 
 
 def guac_gpu_node(ph):
@@ -221,11 +226,11 @@ def guac_gpu_node(ph):
 
 # --guacamole: the AW8697 haptics driver's RAM waveforms (bsd/dev/sweet_haptic.c, ADT /sweet-haptic), from the
 # phone's /vendor/firmware (OnePlus; not in git): the set for this motor's resonance (f0 168.9 Hz -> _168).
-HAPTIC_RAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../dtb/haptics/aw8697_haptic_168.bin')
+HAPTIC_RAM = os.path.join(_DTB, 'haptics/aw8697_haptic_168.bin')
 # --hotdogg: the set for its motor's own f0 (read from the phone, /sys/class/leds/vibrator/f0 or the AW8697 log;
 # aw8697_haptic_<f0>.bin), copied as dtb/hotdogg/aw8697_haptic.bin; not in git.
 if HOTDOGG:
-    HAPTIC_RAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../dtb/hotdogg/aw8697_haptic.bin')
+    HAPTIC_RAM = os.path.join(_DTB, 'hotdogg/aw8697_haptic.bin')
 
 
 def guac_haptic_node(ph):
