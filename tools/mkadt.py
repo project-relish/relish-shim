@@ -2,7 +2,7 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--guacamole] [--scale2] [--ram5g] [--ram 6|8|12] [--hotdogg]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--guacamole] [--scale2] [--ram5g] [--ram 6|8|12] [--hotdogg] [--gpuum]
 """
 import hashlib, os, struct, sys
 
@@ -94,12 +94,15 @@ LOW_POOL = [
 # (first 2 MiB for BHI/SBL, remainder reserved for stage-2b rings and Sahara buffers).
 HOTDOGG_LOW_POOL = [(a, 0xb9900000) if (a, b) == (0xace00000, 0xbbb00000) else (a, b) for a, b in LOW_POOL]
 RAM_GB = int(sys.argv[sys.argv.index('--ram') + 1]) if '--ram' in sys.argv else None
+GPU_UM = '--gpuum' in sys.argv
 if HOTDOGG:
     GUACAMOLE = True
     RAM_GB = RAM_GB or 12
     if RAM_GB != 12:
         sys.exit('--hotdogg: the 7T Pro 5G McLaren has 12 GB')
 GPU_POOL = None  # None: no pool-ranges (the kernel's guacamole table)
+if GPU_UM and (RAM_GB is None or not GUACAMOLE):
+    sys.exit('--gpuum needs --ram (or --hotdogg)')
 if RAM_GB is not None:
     if RAM_GB not in RAM_LAYOUTS:
         sys.exit(f'--ram {RAM_GB}: known sizes are ' + ', '.join(map(str, RAM_LAYOUTS)))
@@ -111,6 +114,14 @@ if RAM_GB is not None:
     assert HIGH_PHYS_BASE + HIGH_MEM_SIZE == high[0] and high[1] == 0x80000000 + (RAM_GB << 30)
     if HOTDOGG or RAM_GB != 8:
         GPU_POOL = [high] + (HOTDOGG_LOW_POOL if HOTDOGG else LOW_POOL)
+    # --gpuum (2026-12-11, unified GPU memory test): the pool's high range goes to XNU (its window runs to the end of
+    # DDR: 10 GiB on 12 GB), the GPU keeps only the low-bank ranges, and the kernel must be booted with sweetgpuum=2
+    # (client buffers from XNU pages). build.sh -gpuum passes both.
+    if GPU_UM:
+        HIGH_MEM_SIZE = high[1] - HIGH_PHYS_BASE
+        GPU_POOL = HOTDOGG_LOW_POOL if HOTDOGG else LOW_POOL
+        print(f"--gpuum: XNU {HIGH_MEM_SIZE / (1 << 30):.2f} GiB {HIGH_PHYS_BASE:#x}-{high[1]:#x}, GPU pool "
+              f"{sum(e - a for a, e in GPU_POOL) >> 20} MiB low only (/sweet-gpu unified-memory = 2)", file=sys.stderr)
     if HOTDOGG or RAM_GB != 8:
         print(f"warning: the {RAM_GB} GB layout{' on hotdogg' if HOTDOGG else ''} has not run on a phone yet "
               "(check its /proc/iomem)", file=sys.stderr)
@@ -207,6 +218,8 @@ def guac_gpu_node(ph):
     props = [ph(), ('compatible', cstr('qcom,adreno-640.1'))]
     if GPU_POOL:
         props.append(('pool-ranges', b''.join(u64(a) + u64(b) for a, b in GPU_POOL)))
+    if GPU_UM:  # the kernel's sweetgpuum default: client buffers from XNU pages first (a boot-arg still overrides)
+        props.append(('unified-memory', u32(2)))
     for prop, name, limit in (('gmu-firmware', 'a640_gmu.bin', 0x40000),
                               ('sqe-firmware', 'a630_sqe.fw', 0x8004),
                               ('zap-metadata', 'a640_zap.mdt', 0x4000),

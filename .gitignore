@@ -3,3 +3,4 @@
 shim/art/*-preview.png
 shim/out/
 __pycache__/
+.DS_Store
