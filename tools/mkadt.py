@@ -2,7 +2,7 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--guacamole] [--scale2] [--ram5g] [--ram 6|8|12] [--hotdogg] [--gpuum]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--guacamole] [--scale2] [--ram5g] [--ram 6|8|12] [--hotdogg] [--hotdog] [--gpuum]
 """
 import hashlib, os, struct, sys
 
@@ -68,6 +68,10 @@ if '--rootfile-map' in sys.argv:
 # 4085 mAh battery.
 HOTDOGG = '--hotdogg' in sys.argv
 HOTDOGG_BATTERY_MAH = 4085
+# --hotdog (2026-12-24, NOT TESTED ON A PHONE): the OnePlus 7T Pro without 5G (HD1910/1911/1913/1917), 8 or 12 GB. Uses
+# guacamole's memory layout, with /sweet-board for its name and battery (4085 mAh, as hotdogg). GPU firmware and haptics
+# from its own /vendor/firmware (gpu/fw-hotdog, hotdog/aw8697_haptic.bin): the zap shader is signed per OEM build.
+HOTDOG = '--hotdog' in sys.argv
 # --ram 6|8|12 (2026-11-25, GB of DDR on the phone; implies --highmem): the 7 Pro ships with 6, 8 or 12 GB, the 7T Pro
 # 5G McLaren with 12. DDR on SM8150 is 0x80000000-0xbbb00000 plus 0xc0000000 up to 0x80000000 + RAM, so each size gets
 # XNU's window from 0x1_00000000 and the GPU pool's high range from the window's top to the end of DDR, plus the same
@@ -93,13 +97,21 @@ LOW_POOL = [
 # Keep 0xc0000000-0xc4000000 out of this pool: the SDX55's 32-bit MHI DMA uses that 64 MiB low-memory window
 # (first 2 MiB for BHI/SBL, remainder reserved for stage-2b rings and Sahara buffers).
 HOTDOGG_LOW_POOL = [(a, 0xb9900000) if (a, b) == (0xace00000, 0xbbb00000) else (a, b) for a, b in LOW_POOL]
-RAM_GB = int(sys.argv[sys.argv.index('--ram') + 1]) if '--ram' in sys.argv else None
+# the last --ram counts: build.sh -ram N comes after the manifest's own
+RAM_GB = int(sys.argv[len(sys.argv) - sys.argv[::-1].index('--ram')]) if '--ram' in sys.argv else None
 GPU_UM = '--gpuum' in sys.argv
+if HOTDOG:
+    if HOTDOGG:
+        sys.exit('--hotdog and --hotdogg are two different phones')
+    GUACAMOLE = True
+    RAM_GB = RAM_GB or 8
 if HOTDOGG:
     GUACAMOLE = True
     RAM_GB = RAM_GB or 12
     if RAM_GB != 12:
         sys.exit('--hotdogg: the 7T Pro 5G McLaren has 12 GB')
+# the addresses in the tree, apart per phone model: Bluetooth uses its one as it is (Wi-Fi takes the chip's: wland/wifimac.h)
+MAC_BOARD = 0x20 if HOTDOG else 0 if HOTDOGG else 0x10 if GUACAMOLE else 0
 GPU_POOL = None  # None: no pool-ranges (the kernel's guacamole table)
 if GPU_UM and (RAM_GB is None or not GUACAMOLE):
     sys.exit('--gpuum needs --ram (or --hotdogg)')
@@ -206,6 +218,8 @@ GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw')
 # guacamole's), research/gpu/fw-hotdogg, not in git.
 if HOTDOGG:
     GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw-hotdogg')
+if HOTDOG:
+    GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw-hotdog')
 
 
 def guac_gpu_node(ph):
@@ -244,6 +258,8 @@ HAPTIC_RAM = os.path.join(_DTB, 'haptics/aw8697_haptic_168.bin')
 # aw8697_haptic_<f0>.bin), copied as dtb/hotdogg/aw8697_haptic.bin; not in git.
 if HOTDOGG:
     HAPTIC_RAM = os.path.join(_DTB, 'hotdogg/aw8697_haptic.bin')
+if HOTDOG:
+    HAPTIC_RAM = os.path.join(_DTB, 'hotdog/aw8697_haptic.bin')
 
 
 def guac_haptic_node(ph):
@@ -308,9 +324,9 @@ def build(seed=None, qemu=False, highmem=False):
         # IONetworkController on every query, and installd asks once per
         # bundle, so LaunchServices' rebuild crawls (ios-flame's finding,
         # HANDOFF "Black wallpaper fixed"). Locally administered, ours.
-        ('mac-address-wifi0', bytes([0x02, 0x53, 0x57, 0x45, 0x45, 0x01])),
-        ('mac-address-bluetooth0', bytes([0x02, 0x53, 0x57, 0x45, 0x45, 0x02])),
-        ('mac-address-ethernet0', bytes([0x02, 0x53, 0x57, 0x45, 0x45, 0x03])),
+        ('mac-address-wifi0', bytes([0x02, 0x53, 0x57, 0x45, 0x45, MAC_BOARD + 1])),
+        ('mac-address-bluetooth0', bytes([0x02, 0x53, 0x57, 0x45, 0x45, MAC_BOARD + 2])),
+        ('mac-address-ethernet0', bytes([0x02, 0x53, 0x57, 0x45, 0x45, MAC_BOARD + 3])),
         # Security status as on a dev-fused, undemoted board (tuple 0,0,1,1):
         # MobileGestalt reads these from /chosen, and mobileactivationd's
         # DeviceType then takes its native "Hactivation" branch (state
@@ -418,7 +434,7 @@ def build(seed=None, qemu=False, highmem=False):
             ('vendor-id', u32(0x05ac)),
             ('product-id', u32(0x12a0)),
             ('coex', u32(2)),
-            ('local-mac-address', bytes([0x02, 0x53, 0x57, 0x45, 0x45, 0x02])),
+            ('local-mac-address', bytes([0x02, 0x53, 0x57, 0x45, 0x45, MAC_BOARD + 2])),
         ])])] if GUACAMOLE else []) + [
         # Main display: IOMobileFramebuffer.framework counts /arm-io children
         # with this device_type and reads the canvas size from the node
@@ -500,8 +516,8 @@ def build(seed=None, qemu=False, highmem=False):
     pram = node('pram', [ph(), ('reg', u64(panic_base) + u64(PANIC_LOG_SIZE))])
     # --hotdogg: board identity for the kernel (SweetBattery: battery-design-mah). guacamole has no node, so its
     # ADT stays byte-identical and the kernel keeps its built-in guacamole values.
-    board = [node('sweet-board', [ph(), ('board', cstr('hotdogg')),
-                                  ('battery-design-mah', u32(HOTDOGG_BATTERY_MAH))])] if HOTDOGG and not qemu else []
+    board = [node('sweet-board', [ph(), ('board', cstr('hotdogg' if HOTDOGG else 'hotdog')),
+                                  ('battery-design-mah', u32(HOTDOGG_BATTERY_MAH))])] if (HOTDOGG or HOTDOG) and not qemu else []
     # --hotdogg: RC1's iommu-map and SID base from the live DT (pcie@1c08000), big-endian cells as in the FDT, for
     # sweet_pcie1.c's BDF-to-SID table (Linux qcom_pcie_config_sid_1_9_0): RID 0x000..0xf00 -> SID 0x1e00..0x1e0f.
     be32 = lambda *v: struct.pack('>%dI' % len(v), *v)

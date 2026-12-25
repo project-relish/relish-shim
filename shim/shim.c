@@ -402,7 +402,7 @@ static const char *board_check(uint64_t dtb)
 	uint32_t id0 = (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
 	uint32_t id1 = (uint32_t)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7];
 	if (id0 != 8 || id1 != BOARD_ID_SUBTYPE)
-		return id1 == 0 ? "this is a OnePlus 7 Pro (board-id 8/0), not " BOARD_NAME :
+		return id1 == 0 ? "this is a OnePlus 7 Pro or 7T Pro (board-id 8/0), not " BOARD_NAME :
 		       id1 == 2 ? "this is a OnePlus 7T Pro 5G McLaren (board-id 8/2), not " BOARD_NAME :
 				  "unknown board-id, not " BOARD_NAME;
 	if (!fdt_root_prop(dtb, "model", &v, &len) || len == 0)

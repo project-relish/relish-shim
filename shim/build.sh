@@ -5,12 +5,14 @@ cd "$(dirname "$0")"
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -fno-jump-tables -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
-# BOARD=guacamole ./build.sh  -> OnePlus 7 Pro; BOARD=hotdogg -> OnePlus 7T Pro 5G McLaren (see board.h); default sweet.
+# BOARD=guacamole ./build.sh  -> OnePlus 7 Pro; BOARD=hotdogg -> OnePlus 7T Pro 5G McLaren;
+# BOARD=hotdog -> OnePlus 7T Pro (see board.h); default sweet.
 BOARD=${BOARD:-sweet}
 case "$BOARD" in
 sweet) ;;
 guacamole) CFLAGS="$CFLAGS -DBOARD_GUACAMOLE" ;;
 hotdogg) CFLAGS="$CFLAGS -DBOARD_HOTDOGG" ;;
+hotdog) CFLAGS="$CFLAGS -DBOARD_HOTDOG" ;;
 *) echo "unknown BOARD=$BOARD" >&2; exit 1 ;;
 esac
 # ANDROID_DEBUG=1: the Android path keeps its text (layout, addresses) and waits 20 s before jumping to Linux.
@@ -18,6 +20,8 @@ esac
 # EXTRA_CFLAGS: e.g. "-DANDROID_CHAINLOAD -DANDROID_SRC_B" (the menu loads recovery_b itself instead of restarting into it)
 [ -z "${EXTRA_CFLAGS:-}" ] || CFLAGS="$CFLAGS $EXTRA_CFLAGS"
 mkdir -p out
+# binutils before 2.39 has neither the warning nor the switch that silences it
+NOWARN=; aarch64-linux-gnu-ld --help | grep -q no-warn-rwx-segments && NOWARN=-Wl,--no-warn-rwx-segments
 # The boot picture (tools/mkbootpic.py IMAGE); without one, an empty header: the OS's menu picture is shown instead.
 [ -f out/bootpic.bin ] || python3 ../tools/mkbootpic.py --none
 # The Android entry's picture: out/android-icon.bin when the user made one (git-ignored), else the committed one.
@@ -33,7 +37,7 @@ done
 # header's image_size (start.o, linked at 0) may be an absolute address.
 abs=$(aarch64-linux-gnu-readelf -r out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/inflate.o out/bootopts.o out/ufs.o out/gpt.o out/spmi.o out/bootsel.o out/android.o out/menu.o out/touch.o | grep -c ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations in C objects" >&2; exit 1; }
-$CC $CFLAGS -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N \
+$CC $CFLAGS -static -T shim.ld -Wl,--build-id=none $NOWARN -Wl,-N \
 	out/start.o out/art.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/inflate.o out/bootopts.o out/ufs.o out/gpt.o out/spmi.o out/bootsel.o out/android.o out/menu.o out/touch.o -o out/shim.elf
 $OBJCOPY -O binary out/shim.elf out/Image
 # ABL copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
