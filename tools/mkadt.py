@@ -4,7 +4,7 @@
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--guacamole] [--scale2] [--ram5g] [--ram 6|8|12] [--hotdogg] [--hotdog] [--gpuum]
 """
-import hashlib, os, struct, sys
+import hashlib, os, re, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Relish (2026-12-11): the device's own inputs (Apple device trees, phone firmware) are never in git; build.sh points
@@ -67,6 +67,10 @@ if '--rootfile-map' in sys.argv:
 # PMIC and Wi-Fi as guacamole, so it implies --guacamole and --highmem. /sweet-board carries the board name and the
 # 4085 mAh battery.
 HOTDOGG = '--hotdogg' in sys.argv
+# --recovery FILE: Relish Recovery's RAM disk (relish-userland/recovery/mkrecovery.py), found there by the kernel's sweet_recovery.c. 2026-12-31
+RECOVERY = open(sys.argv[sys.argv.index('--recovery') + 1], 'rb').read() if '--recovery' in sys.argv else None
+if RECOVERY is not None and RECOVERY[:8] != b'SWRECOV1':
+    sys.exit('--recovery: not made by mkrecovery.py')
 HOTDOGG_BATTERY_MAH = 4085
 # --hotdog (2026-12-24, NOT TESTED ON A PHONE): the OnePlus 7T Pro without 5G (HD1910/1911/1913/1917), 8 or 12 GB. Uses
 # guacamole's memory layout, with /sweet-board for its name and battery (4085 mAh, as hotdogg). GPU firmware and haptics
@@ -166,7 +170,8 @@ D22AP_ADT = os.path.join(_RESEARCH, 'ipsw-x/d22ap.adt')
 #   ipsw img4 im4p extract research/ios26/DeviceTree.d73ap.im4p -o research/ios26/d73ap.adt
 # chip-id, ECID and /chosen/manifest-properties stay as before on purpose: IOPlatformUUID (ByHost prefs, the
 # kernel's migration-skip plist A9683613-...) is derived from chip-id + ECID, and cryptexd already accepts them.
-D73AP_ADT = os.path.join(_RESEARCH, 'ios26/d73ap.adt')
+# 2026-12-31: or where ProjectRelish's ios27-source-tars.sh puts it, with RELISH_RESEARCH = research or research/ios27.2
+D73AP_ADT = next((p for p in (os.path.join(_RESEARCH, d, 'd73ap.adt') for d in ('ios26', '', 'ios27.2')) if os.path.exists(p)), os.path.join(_RESEARCH, 'ios26/d73ap.adt'))
 IDENTITY = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else 'd22'
 if IDENTITY not in ('d22', 'd73'):
     sys.exit('--identity: d22 (iPhone X, default) or d73 (iPhone 14 Pro)')
@@ -190,7 +195,7 @@ def d22ap_product_child(child, path=None):
 def d22ap_product(path=None):
     path = path or IDENT_ADT
     if IDENTITY == 'd73' and not os.path.exists(path):
-        sys.exit(f'--identity d73 needs {path} (see D73AP_ADT above)')
+        sys.exit(f'--identity d73 needs {path} (or d73ap.adt right in RELISH_RESEARCH): ProjectRelish scripts/ios/ios27-source-tars.sh makes it')
     """/product properties of the real D22AP tree, without the syscfg
     placeholders iBoot would fill in (flag bit set) and the node bookkeeping."""
     if not os.path.exists(path):
@@ -223,6 +228,14 @@ if HOTDOGG:
     GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw-hotdogg')
 if HOTDOG:
     GPU_FW_DIR = os.path.join(_RESEARCH, 'gpu/fw-hotdog')
+# 2026-12-31: or where ProjectRelish's mkwlanfw.sh puts it: beside the iOS files, for the one phone it was copied from. Another phone's: EXTRAS_FW=DIR, as there
+if not os.path.exists(os.path.join(GPU_FW_DIR, 'a640_gmu.bin')):
+    for _d in ([os.path.join(os.environ['EXTRAS_FW'], 'gpu')] if os.environ.get('EXTRAS_FW') else
+               [os.path.join(_RESEARCH, x) for x in ('extras/fw/gpu', 'ios27.2/extras/fw/gpu')] if GUACAMOLE and not HOTDOGG and not HOTDOG else []):
+        if os.path.exists(os.path.join(_d, 'a640_gmu.bin')):
+            GPU_FW_DIR = _d
+            print(f'graphics firmware: {_d}', file=sys.stderr)
+            break
 
 
 def guac_gpu_node(ph):
@@ -274,6 +287,19 @@ def guac_haptic_node(ph):
     if not 8 < len(blob) <= 0x4000 or ((blob[0] << 8) | blob[1]) != (sum(blob[2:]) & 0xffff):
         raise ValueError(f'{HAPTIC_RAM}: bad size or checksum')
     return [node('sweet-haptic', [ph(), ('compatible', cstr('awinic,aw8697')), ('ram', blob)])]
+
+
+def own_identity():
+    """--model NAME (iOS): the phone's own model number (HD1925) where an iPhone has Apple's, for Settings > General >
+    About and every program that asks MobileGestalt (ModelNumber, RegulatoryModelNumber), and room for its own serial
+    number, which the shim fills in at every start (shim/loader.c adt_serial): it is never in a file. The internal name
+    (iPhone15,2), which programs choose their layout and features by, stays."""
+    if '--model' not in sys.argv:
+        return []
+    model = sys.argv[sys.argv.index('--model') + 1]
+    assert re.fullmatch('[A-Za-z0-9-]{1,31}', model), model
+    return [('model-number', cstr(model)), ('regulatory-model-number', cstr(model)), ('region-info', cstr('')),
+            ('serial-number', bytes(32))]
 
 
 def build(seed=None, qemu=False, highmem=False):
@@ -545,9 +571,11 @@ def build(seed=None, qemu=False, highmem=False):
         ('target-type', cstr(IDENT[2])),
         ('target-sub-type', cstr(IDENT[0])),
         ('manufacturer', cstr('Apple Inc.')),
+    ] + own_identity() + [
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + board + pcie1 + (guac_gpu_node(ph) + guac_haptic_node(ph) if GUACAMOLE and not qemu else []) + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + board + pcie1 + (guac_gpu_node(ph) + guac_haptic_node(ph) if GUACAMOLE and not qemu else []) + product + ([] if qemu else [ufs])
+      + ([node('sweet-recovery', [ph(), ('image', RECOVERY)])] if RECOVERY is not None else []))
 
 
 if __name__ == '__main__':

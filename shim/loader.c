@@ -304,6 +304,60 @@ const char *loader_boot(uintptr_t dtb)
 	return loader_boot_n(dtb, 0);
 }
 
+/*
+ * relish142: the phone's own serial number. ABL names it in the kernel command line it writes into the FDT
+ * (androidboot.serialno=); tools/mkadt.py --model leaves 32 zero bytes for it in the ADT root ("serial-number", which
+ * xnu publishes as IOPlatformSerialNumber). It is only known here, so it is in no boot image. Without one the
+ * property gets another name: the OS then sees no serial number, as before. 1: written, 0: none, -1: no such property.
+ */
+static int adt_serial(uintptr_t adt, uintptr_t dtb)
+{
+	static const char want[] = "serial-number", key[] = "androidboot.serialno=";
+	const int kl = sizeof(key) - 1;
+	uint32_t props = *(volatile uint32_t *)adt;
+	uintptr_t at = adt + 8, prop = 0;
+	for (uint32_t i = 0; i < props && i < 64; i++) {
+		volatile const char *name = (volatile const char *)at;
+		uint32_t size = *(volatile uint32_t *)(at + 32) & 0x7fffffff;
+		unsigned k = 0;
+		while (k < sizeof(want) && name[k] == want[k])
+			k++;
+		if (k == sizeof(want) && size == 32) {
+			prop = at;
+			break;
+		}
+		at += 36 + ((size + 3) & ~3u);
+	}
+	if (!prop)
+		return -1;
+	volatile char *out = (volatile char *)(prop + 36);
+	uintptr_t val;
+	uint32_t len;
+	int n = 0;
+	if (fdt_chosen_prop(dtb, "bootargs", &val, &len)) {
+		volatile const char *s = (volatile const char *)val;
+		for (uint32_t i = 0; i + kl < len && s[i]; i++) {
+			int k = 0;
+			if (i && s[i - 1] != ' ')
+				continue;
+			while (k < kl && s[i + k] == key[k])
+				k++;
+			if (k < kl)
+				continue;
+			for (uint32_t j = i + kl; j < len && n < 31; j++) {
+				char c = s[j];
+				if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')))
+					break;
+				out[n++] = (c >= 'a' && c <= 'z') ? c - 32 : c;	/* capitals, as Apple writes them */
+			}
+			break;
+		}
+	}
+	if (!n)
+		*(volatile char *)prop = 'x';
+	return n > 0;
+}
+
 const char *loader_boot_n(uintptr_t dtb, int n)
 {
 	uint64_t rd_start, rd_end;
@@ -394,6 +448,7 @@ const char *loader_boot_n(uintptr_t dtb, int n)
 	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
 	copy64(adt_pa, base + p->adt_off, p->adt_size);
+	con_hex("SERIAL", (uint64_t)(int64_t)adt_serial(adt_pa, dtb));
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top = ba_pa + PAGE_16K;
 

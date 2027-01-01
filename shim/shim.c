@@ -494,7 +494,7 @@ void shim_main(uint64_t dtb)
 		kept = mem[5];
 	/* Filled in code, not with an initializer: a table of string pointers in data would need
 	 * relocation, and the shim runs unrelocated. */
-	struct menu_entry entries[6];
+	struct menu_entry entries[7];
 	int npay = loader_count(dtb);
 	/* 2026-12-11 (Relish): the image's settings (bootopts.c): menu titles, Android on/off, boot options */
 	static struct bootopts bo;
@@ -533,11 +533,15 @@ void shim_main(uint64_t dtb)
 	entries[2].icon = menu_icon_android;
 	for (int i = 0; i < 3; i++)
 		entries[i].small = 0;
-	/* small buttons: Options (when the image has boot options), Restart, Power off */
-	int i_opts = bo.nopt > 0 ? 3 : -1;
-	int i_restart = bo.nopt > 0 ? 4 : 3, nent = i_restart + 2;
+	/* small buttons: Options (when the image has boot options), Recovery (when it has one), Restart, Power off */
+	int i_restart = 3;
+	int i_opts = bo.nopt > 0 ? i_restart++ : -1;
+	int i_recovery = bo.recovery && ios_pay >= 0 ? i_restart++ : -1;
+	int nent = i_restart + 2;
 	if (i_opts >= 0)
 		entries[i_opts].title = "Options";
+	if (i_recovery >= 0)
+		entries[i_recovery].title = "Recovery";
 	entries[i_restart].title = "Restart";
 	entries[i_restart + 1].title = "Power off";
 	for (int i = 3; i < nent; i++) {
@@ -555,6 +559,16 @@ void shim_main(uint64_t dtb)
 	    mem[18] == (uint8_t)((mem[12] + mem[13] + mem[14] + mem[15] + mem[16] + mem[17]) ^ 0x5a))
 		optmask = (uint32_t)mem[12] | (uint32_t)mem[13] << 8 | (uint32_t)mem[14] << 16 | (uint32_t)mem[15] << 24;
 	int opts_changed = 0;
+	/*
+	 * 2026-12-31: iOS or recovery itself asked for recovery at this start (kern.sweet_next_start: bytes 20-22 of the menu
+	 * block). The mark goes first, so whatever happens next, the start after this one shows the menu.
+	 */
+	int asked = memok && mem[0] == 'S' && mem[1] == 'W' && mem[2] == 'B' && mem[3] == 'M' && mem[20] == 'R' &&
+		    mem[21] == 'C' && mem[22] == (uint8_t)~'R';
+	if (asked) {
+		mem[20] = mem[21] = mem[22] = 0;
+		asked = !ufs_bootmem_write(mem) && i_recovery >= 0;
+	}
 	/* MMU on for drawing (mmu.c: image Normal WB, framebuffer Normal-NC, everything else Device as
 	 * with the MMU off); off again before the UFS write below. Without it the menu still works, slowly. */
 	stage = "menu mmu";
@@ -564,8 +578,14 @@ void shim_main(uint64_t dtb)
 	stage = "menu";
 	/* Restart / Power off (PSCI) never return when they work; if one does, the menu comes back
 	 * with no countdown. Neither is remembered as the default. */
-	int choice = menu_choose(entries, nent, def, 5000);
+	int recovery = 0;
+	int choice = asked ? i_recovery : menu_choose(entries, nent, def, 5000);
 	while (choice >= 3) {
+		if (choice == i_recovery) {
+			recovery = 1;
+			choice = 0;
+			break;
+		}
 		if (choice == i_opts) {
 			struct menu_opt mo[BOOTOPT_MAX];
 			for (int i = 0; i < bo.nopt; i++) {
@@ -599,7 +619,7 @@ void shim_main(uint64_t dtb)
 	if (menu_mmu)
 		mmu_disable();
 	stage = "bootsel";
-	if (memok && (choice != kept || opts_changed)) {	/* written only when the choice or the options changed */
+	if (memok && !recovery && (choice != kept || opts_changed)) {	/* written only when the choice or the options changed */
 		for (unsigned i = 0; i < sizeof(mem); i++)
 			mem[i] = 0;
 		mem[0] = 'S'; mem[1] = 'W'; mem[2] = 'B'; mem[3] = 'M'; mem[4] = 1;
@@ -683,7 +703,7 @@ void shim_main(uint64_t dtb)
 	/* the boot options that apply to this OS, merged into its boot-args by the loader (loader.c args_merge) */
 	static char optwords[1024];
 	bootopts_words(&bo, optmask, choice == 1 ? BOOTOPT_MACOS : BOOTOPT_IOS, optwords, sizeof(optwords));
-	loader_args_extra = optwords;
+	loader_args_extra = recovery ? bo.recovery : optwords;
 #else
 	int pay_index = 0;
 #endif

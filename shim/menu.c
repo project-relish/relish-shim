@@ -96,11 +96,12 @@ static unsigned keys_now(void)
 /* ---- drawing ---- */
 #define BG		0xff000000u	/* black (2026-11-20; was 0xff0e0e12) */
 #define CARD		0xff24242bu
-#define CARD_SEL	0xff0a84ffu
+#define CARD_SEL	0xff9fd356u	/* 2026-12-31: Relish green, as on the website, with its dark text (was blue) */
+#define TEXT_SEL	0xff0f1a06u
 #define TEXT		0xffffffffu
 #define TEXT_DIM	0xff8e8e93u
 #define TEXT_OFF	0xff55555cu
-#define BAR		0xff0a84ffu
+#define BAR		CARD_SEL
 
 static void fill(int x, int y, int w, int h, uint32_t c)
 {
@@ -262,7 +263,7 @@ static void draw_button(const struct menu_entry *all, int n, int i, int selected
 	int w = btn_w(&all[i]);
 	fill(x - 8, BTN_Y - 8, w + 16, BTN_H + 16, BG);
 	round_rect(x, BTN_Y, w, BTN_H, BTN_H / 2, selected ? CARD_SEL : CARD);
-	text(x + BTN_PAD, BTN_Y + (BTN_H - 16 * BTN_SCALE) / 2, BTN_SCALE, all[i].title, TEXT);
+	text(x + BTN_PAD, BTN_Y + (BTN_H - 16 * BTN_SCALE) / 2, BTN_SCALE, all[i].title, selected ? TEXT_SEL : TEXT);
 }
 
 /* The entry under panel pixel (x, y): a picture (with its ring margin) or a small button; -1 = none. */

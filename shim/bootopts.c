@@ -27,7 +27,7 @@ void bootopts_parse(struct bootopts *b, const char *src, uint64_t n)
 {
 	b->present = src != 0;
 	b->android = 1;
-	b->title_ios = b->title_macos = b->detail_ios = b->detail_macos = 0;
+	b->title_ios = b->title_macos = b->detail_ios = b->detail_macos = b->recovery = 0;
 	b->nopt = 0;
 	b->hash = 0;
 	if (!src)
@@ -51,6 +51,8 @@ void bootopts_parse(struct bootopts *b, const char *src, uint64_t n)
 			b->detail_ios = line + 11;
 		else if (starts(line, "detail.macos="))
 			b->detail_macos = line + 13;
+		else if (starts(line, "recovery=") && line[9])
+			b->recovery = line + 9;
 		else if (starts(line, "opt=") && b->nopt < BOOTOPT_MAX) {
 			char *id = line + 4, *label = cut(id, '|'), *os = label ? cut(label, '|') : 0;
 			char *def = os ? cut(os, '|') : 0, *words = def ? cut(def, '|') : 0;
